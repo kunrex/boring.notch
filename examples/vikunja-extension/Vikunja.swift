@@ -39,6 +39,7 @@ private struct VikunjaTab: View {
                     HStack(alignment: .center, spacing: 8) {
                         HStack(spacing: 8) {
                             Text("Vikunja").fontWeight(.semibold).fixedSize()
+                            projectSelector
                             // Only the age label ticks; the rest redraws on model changes.
                             TimelineView(.periodic(from: .now, by: 15)) { time in
                                 Text(model.freshness(now: time.date))
@@ -88,6 +89,39 @@ private struct VikunjaTab: View {
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.black).preferredColorScheme(.dark).clipped().disabled(!model.available)
+    }
+    private var projectSelector: some View {
+        Menu {
+            Section("Projects") {
+                ForEach(model.projects) { project in
+                    projectButton(project)
+                }
+            }
+            Section("Saved filters") {
+                ForEach(model.savedFilters) { project in
+                    projectButton(project)
+                }
+            }
+            Divider()
+            Button("Refresh projects and saved filters") { model.discover() }
+        } label: {
+            Text(model.projectTitle)
+                .lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: compact ? 72 : 120, alignment: .leading)
+        }
+        .menuStyle(.borderlessButton).controlSize(.mini).fixedSize(horizontal: false, vertical: true)
+        .tint(accent).disabled(!model.configured)
+        .help("Project or saved filter: \(model.projectTitle)")
+        .accessibilityLabel("Project or saved filter")
+    }
+    private func projectButton(_ project: VikunjaProject) -> some View {
+        Button { model.selectProject(project.id) } label: {
+            if model.projectID == project.id {
+                Label(project.title, systemImage: "checkmark")
+            } else {
+                Text(project.title)
+            }
+        }
     }
     /// Same control as Homelab's Current/Services switch: mini segmented, 9 pt, 16 pt tall,
     /// 66 pt per segment minimum. Long titles widen it; past half the header it scrolls.
@@ -195,10 +229,8 @@ private struct VikunjaSettings: View {
                 if let error = model.settingsError { Text(error).font(.caption).foregroundStyle(.red) }
             }
             Divider()
-            Picker("Project", selection: Binding(get: { model.projectID }, set: { model.selectProject($0) })) {
-                Text("Select a project").tag(nil as Int64?)
-                ForEach(model.projects) { Text($0.title).tag(Optional($0.id)) }
-            }
+            Text("Choose a project or saved filter from the menu next to Vikunja in the notch.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if model.views.count > 1 {
                 Picker("Kanban view", selection: Binding(get: { model.viewID }, set: { model.selectView($0) })) {
                     Text("Select a view").tag(nil as Int64?)
@@ -206,7 +238,7 @@ private struct VikunjaSettings: View {
                 }
             }
             HStack(spacing: 8) {
-                Button("Refresh projects") { model.discover() }.disabled(model.loading)
+                Button("Refresh projects and saved filters") { model.discover() }.disabled(model.loading)
                 if model.loading { ProgressView().controlSize(.small) }
                 if let error = model.error { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(2) }
             }.disabled(!model.configured)

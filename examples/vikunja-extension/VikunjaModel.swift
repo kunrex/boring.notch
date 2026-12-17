@@ -30,7 +30,12 @@ struct VikunjaTask: Decodable, Identifiable {
         }
     }
 }
-struct VikunjaProject: Decodable, Identifiable { let id: Int64; let title: String }
+struct VikunjaProject: Decodable, Identifiable {
+    let id: Int64
+    let title: String
+    // Upstream saved_filters.go: project ID = -filter ID - 1; -1 is Favorites.
+    var isSavedFilter: Bool { id < -1 }
+}
 struct VikunjaView: Decodable, Identifiable {
     let id: Int64
     let title: String
@@ -111,10 +116,12 @@ struct VikunjaAPI {
         for page in 1...1000 {
             let (data, response) = try await get("projects", base: base, token: token, page: page)
             let rows: [VikunjaProject] = try decode(data, endpoint: "projects")
-            // v0.24.x repeats favorites/saved filters (negative IDs) on every page; they are not projects.
-            let new = rows.filter { $0.id > 0 && seen.insert($0.id).inserted }
+            // Saved filters repeat on every page, outside real-project pagination.
+            // Keep their server-provided virtual IDs; exclude Favorites (-1) and zero.
+            let new = rows.filter { ($0.id > 0 || $0.isSavedFilter) && seen.insert($0.id).inserted }
+            let newProjects = new.filter { $0.id > 0 }
             result += new
-            if new.isEmpty && rows.contains(where: { $0.id > 0 }) {
+            if newProjects.isEmpty && rows.contains(where: { $0.id > 0 }) {
                 throw VikunjaFailure(message: "Incomplete pagination response: repeated project page.")
             }
             if let header = response.value(forHTTPHeaderField: "x-pagination-total-pages") {
@@ -123,7 +130,7 @@ struct VikunjaAPI {
                 }
                 if page >= total { return result }
                 guard !rows.isEmpty else { throw VikunjaFailure(message: "Incomplete pagination response.") }
-            } else if new.isEmpty {
+            } else if newProjects.isEmpty {
                 // Without the header, short pages are not the end (servers may cap per_page);
                 // an empty or virtual-only page is.
                 return result
@@ -266,14 +273,18 @@ final class VikunjaModel: ObservableObject {
     @Published private(set) var available = true
     @Published var selection: Int64?
     @Published private(set) var projects: [VikunjaProject] = []
+    @Published private(set) var savedFilters: [VikunjaProject] = []
     @Published private(set) var views: [VikunjaView] = []
+    var projectTitle: String {
+        (projects + savedFilters).first(where: { $0.id == projectID })?.title ?? "Select project"
+    }
     @Published private(set) var projectID: Int64?
     @Published private(set) var viewID: Int64?
     var setupMessage: String? {
         // A failed request is not evidence that the server has no Kanban view.
         if error != nil { return nil }
-        if projectID == nil { return "Discover projects and select a project in Settings." }
-        if !viewsDiscovered { return "Discover Kanban views for this project in Settings." }
+        if projectID == nil { return "Select a project or saved filter next to Vikunja above." }
+        if !viewsDiscovered { return "Refresh projects and saved filters using the menu above." }
         if views.isEmpty { return "No Kanban view. Create one for this project in Vikunja, then discover again." }
         if viewID == nil { return "Select a Kanban view in Settings." }
         if views.first(where: { $0.id == viewID })?.bucket_configuration_mode == "none" {
@@ -313,7 +324,7 @@ final class VikunjaModel: ObservableObject {
         if let route = apiBase(baseURL)?.absoluteString, defaults.string(forKey: Self.settingKey + ".selectionRoute") == route {
             projectID = (defaults.object(forKey: Self.settingKey + ".project") as? NSNumber)?.int64Value
             viewID = (defaults.object(forKey: Self.settingKey + ".view") as? NSNumber)?.int64Value
-            if projectID.map({ $0 <= 0 }) == true { projectID = nil; viewID = nil }
+            if projectID == 0 || projectID == -1 { projectID = nil; viewID = nil }
         }
         do { token = try store.load(); hasSavedToken = !token.isEmpty }
         catch { settingsError = "Could not read API token from Keychain. Retry Save." }
@@ -343,7 +354,7 @@ final class VikunjaModel: ObservableObject {
             cancel(); token = replacement; hasSavedToken = !replacement.isEmpty; baseURL = value
             defaults.set(value, forKey: Self.settingKey)
             if changedRoute || value.isEmpty { projectID = nil; viewID = nil }
-            projects = []; views = []; viewsDiscovered = false; persistSelection()
+            projects = []; savedFilters = []; views = []; viewsDiscovered = false; persistSelection()
             snapshot = nil; selection = nil; fetchedAt = nil; error = nil; settingsError = nil
             reconcile()
         } catch {
@@ -357,7 +368,7 @@ final class VikunjaModel: ObservableObject {
         defaults.set(viewID, forKey: Self.settingKey + ".view")
     }
     func selectProject(_ id: Int64?) {
-        guard available, configured, id == nil || projects.contains(where: { $0.id == id }) else { return }
+        guard available, configured, id == nil || (projects + savedFilters).contains(where: { $0.id == id }) else { return }
         cancel(); projectID = id; viewID = nil; views = []; viewsDiscovered = false
         snapshot = nil; selection = nil; fetchedAt = nil; error = nil; persistSelection()
         reconcile(discover: true)
@@ -406,7 +417,8 @@ final class VikunjaModel: ObservableObject {
                 do {
                     let projects = try await api.projects(base: base, token: token)
                     guard !Task.isCancelled, let self, self.available, self.generation == generation else { return }
-                    self.projects = projects
+                    self.projects = projects.filter { $0.id > 0 }
+                    self.savedFilters = projects.filter(\.isSavedFilter)
                     if let id = self.projectID, !projects.contains(where: { $0.id == id }) {
                         self.projectID = nil; self.viewID = nil; self.views = []; self.viewsDiscovered = false; self.snapshot = nil; self.fetchedAt = nil; self.selection = nil
                         self.persistSelection()
@@ -423,7 +435,9 @@ final class VikunjaModel: ObservableObject {
                         if let view = views.first(where: { $0.id == self.viewID }), view.bucket_configuration_mode != "none" {
                             let result = try await api.snapshot(base: base, token: token, project: project, view: view)
                             guard !Task.isCancelled, self.available, self.generation == generation else { return }
-                            self.snapshot = result; self.fetchedAt = Date()
+                            self.snapshot = VikunjaSnapshot(buckets: result.buckets,
+                                projects: Dictionary(uniqueKeysWithValues: self.projects.map { ($0.id, $0.title) }))
+                            self.fetchedAt = Date()
                             if !result.buckets.contains(where: { $0.id == self.selection }) { self.selection = result.buckets.first?.id }
                         } else { self.snapshot = nil; self.fetchedAt = nil; self.selection = nil }
                     }

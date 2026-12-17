@@ -53,6 +53,7 @@ private enum Failure: Error { case assertion(String) }
         try decoding()
         try await network()
         try await viewFilters()
+        try await savedFilters()
         try await lifecycle()
         try await layouts()
         try package()
@@ -130,6 +131,27 @@ private enum Failure: Error { case assertion(String) }
         })
         let real = try await virtualAPI.projects(base: base, token: "t")
         try require(real.map(\.id) == [9] && projectCalls == 2, "virtual projects excluded and headerless pagination terminates")
+        for headers in [false, true] {
+            var pages = 0
+            let paginated = VikunjaAPI(send: { request in
+                pages += 1
+                let real = pages == 1 ? #"{"id":9,"title":"First"},"# : pages == 2 ? #"{"id":10,"title":"Second"},"# : ""
+                let json = "[" + real + #"{"id":-1,"title":"Favorites"},{"id":0,"title":"Invalid"},{"id":-8,"title":"Saved"}]"#
+                return (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: headers ? ["x-pagination-total-pages": "2"] : nil)!)
+            })
+            let inventory = try await paginated.projects(base: base, token: "t")
+            try require(inventory.filter { $0.id > 0 }.map(\.id) == [9, 10], "all real project pages survive repeated virtual entries")
+            try require(inventory.filter(\.isSavedFilter).map(\.id) == [-8] && pages == (headers ? 2 : 3), "saved filters deduplicated without extending project pagination")
+        }
+        var repeatedPages = 0
+        let repeatedProjects = VikunjaAPI(send: { request in
+            repeatedPages += 1
+            return (Data(#"[{"id":9,"title":"Repeated"},{"id":-8,"title":"Saved"}]"#.utf8),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        do { _ = try await repeatedProjects.projects(base: base, token: "t"); throw Failure.assertion("repeated projects accepted") }
+        catch let error as VikunjaFailure { try require(error.message.contains("repeated project page") && repeatedPages == 2, "virtual entries do not mask repeated real pages") }
         let delegate = RejectRedirects(), session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         for destination in ["https://other.example/path", "https://host/path", "http://host/path"] {
@@ -174,6 +196,45 @@ private enum Failure: Error { case assertion(String) }
         catch let error as VikunjaFailure {
             try require(error.message == "Unexpected v1 API response from view tasks (Kanban buckets): incompatible schema.", "safe endpoint-aware board error")
         }
+    }
+    @MainActor static func savedFilters() async throws {
+        let suite = "vikunja-filters-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!, store = MemoryToken()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var requests: [URLRequest] = []
+        var removed = false
+        let model = VikunjaModel(defaults: defaults, store: store.store, send: { request in
+            requests.append(request)
+            let path = request.url!.path
+            let json: String
+            if path.hasSuffix("projects") {
+                json = removed ? Self.projects : String(Self.projects.dropLast()) + #",{"id":-8,"title":"Saved across projects"}]"#
+            } else if path.hasSuffix("views") {
+                json = Self.multiple.replacingOccurrences(of: "\"project_id\":9", with: "\"project_id\":-8")
+            } else { json = Self.buckets(Self.task + "," + Self.completed) }
+            return (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["x-pagination-total-pages": "1"])!)
+        })
+        model.configure(url: "https://filters.example/proxy", newToken: "fixture")
+        model.discover()
+        try await settle { !model.loading && model.savedFilters.count == 1 }
+        try require(model.projects.map(\.id) == [9, 10] && model.savedFilters.map(\.id) == [-8], "separate project and saved-filter inventories")
+        model.selectProject(-1)
+        try require(model.projectID == nil, "Favorites cannot be selected")
+        model.selectProject(-8)
+        try await settle { !model.loading && model.views.count == 2 }
+        try require(model.projectID == -8 && model.viewID == nil && model.snapshot == nil, "saved filter preserves multiple Kanban view choice")
+        model.selectView(3)
+        try await settle { !model.loading && model.snapshot != nil }
+        try require(model.projectTitle == "Saved across projects" && model.snapshot?.projects[9] == "Project", "saved filter title and underlying task project labels")
+        try require(requests.last?.url?.path == "/proxy/api/v1/projects/-8/views/3/tasks", "server-provided virtual ID uses unchanged Kanban route")
+        let restored = VikunjaModel(defaults: defaults, store: store.store, send: { _ in throw Failure.assertion("unexpected hidden request") })
+        try require(restored.projectID == -8 && restored.viewID == 3, "saved-filter and view selection restored for same route")
+        restored.stop()
+        removed = true; model.discover()
+        try await settle { !model.loading && model.projectID == nil }
+        try require(model.savedFilters.isEmpty && model.viewID == nil && model.snapshot == nil, "deleted saved filter clears persisted selection and board")
+        try require(defaults.object(forKey: VikunjaModel.settingKey + ".project") == nil, "deleted selection removed from persistence")
+        model.stop()
     }
     @MainActor static func lifecycle() async throws {
         let suite = "vikunja-smoke-" + UUID().uuidString
