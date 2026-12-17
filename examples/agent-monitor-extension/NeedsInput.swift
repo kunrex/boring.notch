@@ -93,6 +93,7 @@ enum AnswerStatusStyle {
         case .closed(.sessionMovedOn): "Closed — the session moved on before this was answered."
         case .closed(.sessionRemoved): "Closed — the session ended before this was answered."
         case .closed(.hubRestarted): "Closed — the hub restarted and no longer knows this question."
+        case .closed(.withdrawn): "Closed — answered at the agent."
         case .answer(let phase):
             switch phase {
             case .sending: "Sending…"
@@ -440,7 +441,7 @@ final class NeedsInputPane: NSView, NSTextViewDelegate {
             row.setAccessibilityLabel(question.request.prompt + ", " + status.label)
         }
         for (index, question) in model.questions.enumerated() {
-            picker.item(at: index)?.title = "Q\(index + 1) · " + question.request.title + " · " + model.status(of: question).label
+            picker.item(at: index)?.title = "Q\(model.questions.count - index) · " + question.request.title + " · " + model.status(of: question).label
         }
 
         guard let question = model.selected else {

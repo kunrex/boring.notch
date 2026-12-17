@@ -166,6 +166,7 @@ final class LiveHub: ObservableObject, AnswerTransport {
         case .notification(let value): model?.receive(value)
         case .interaction(let value): model?.receive(value)
         case .status(let value): model?.receive(value)
+        case .cancelled(let value): model?.receive(value)
         }
     }
 

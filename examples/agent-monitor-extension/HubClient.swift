@@ -35,7 +35,7 @@ enum HubFailure: Error, Equatable {
 
 enum HubEvent {
     case connected(ConnectedEvent), snapshot(SessionsSnapshot), notification(NotificationEvent)
-    case interaction(InteractionRequestEvent), status(ResponseStatusEvent)
+    case interaction(InteractionRequestEvent), status(ResponseStatusEvent), cancelled(RequestCancelledEvent)
 
     static func decode(name: String, data: Data) throws -> Self {
         try validate(name: name, data: data)
@@ -46,6 +46,7 @@ enum HubEvent {
         case "notification": return .notification(try decoder.decode(NotificationEvent.self, from: data))
         case "interaction_request": return .interaction(try decoder.decode(InteractionRequestEvent.self, from: data))
         case "response_status": return .status(try decoder.decode(ResponseStatusEvent.self, from: data))
+        case "request_cancelled": return .cancelled(try decoder.decode(RequestCancelledEvent.self, from: data))
         default: throw HubFailure.protocolError
         }
     }
@@ -71,6 +72,9 @@ enum HubEvent {
         case "response_status":
             let o = try object(json, ["request_id", "response_id", "status"])
             try uuid(o["request_id"]); try uuid(o["response_id"])
+        case "request_cancelled":
+            let o = try object(json, ["request_id", "session_id"])
+            try uuid(o["request_id"]); try uuid(o["session_id"])
         case "sessions_snapshot":
             let o = try object(json, ["revision", "hosts"])
             guard let hosts = o["hosts"] as? [Any] else { throw HubFailure.protocolError }

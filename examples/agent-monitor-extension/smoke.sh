@@ -7,7 +7,7 @@ bundle="${1:-dist/org.example.boringnotch.agent-monitor.bnplugin}"
 codesign --verify --strict --all-architectures "$bundle"
 xcrun swiftc -swift-version 5 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
   -module-name AgentMonitorTests -target "$(uname -m)-apple-macos14.0" \
-  HubWire.swift AgentMonitorModel.swift Fixtures.swift NeedsInput.swift smoke.swift -o "$scratch/agent-monitor-smoke"
+  HubWire.swift HubClient.swift AgentMonitorModel.swift LiveHub.swift AgentMonitor.swift Fixtures.swift NeedsInput.swift smoke.swift -o "$scratch/agent-monitor-smoke"
 "$scratch/agent-monitor-smoke" "$bundle" | tee "$scratch/result.log"
 grep -q '^PASS: .* checks' "$scratch/result.log"
 python3 - "$bundle" <<'PY'

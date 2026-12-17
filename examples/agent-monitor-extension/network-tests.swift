@@ -131,6 +131,11 @@ struct NetworkTests {
             }
             try check(count == 1, "all SSE line endings")
         }
+        var cancelled = HubSSEParser(), withdrawn: HubEvent?
+        for byte in "event: request_cancelled\ndata: {\"request_id\":\"44444444-4444-4444-8444-444444444444\",\"session_id\":\"55555555-5555-4555-8555-555555555555\"}\n\n".utf8 {
+            if let event = try cancelled.feed(byte) { withdrawn = event }
+        }
+        guard case .cancelled? = withdrawn else { throw TestFailure(message: "request_cancelled not parsed") }
         for bad in ["event: connected\ndata: {}\n\n", "event: unknown\ndata: {}\n\n",
                     "event: connected\nevent: connected\ndata: {}\n\n", "id: replay\n\n",
                     "event: connected\ndata: {\"client_id\":false}\n\n",

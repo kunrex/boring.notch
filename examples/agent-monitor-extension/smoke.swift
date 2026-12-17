@@ -58,6 +58,7 @@ struct Smoke {
         do {
             try wire()
             try model()
+            try completion()
             try pane()
             try bundle()
         } catch {
@@ -110,6 +111,105 @@ struct Smoke {
         return InteractionRequestEvent(request: InteractionRequest(id: UUID(), session_id: session, prompt: "Question", actions: [.init(id: "pick", kind: "choose", params: choices)]), notify: notify)
     }
 
+    @MainActor static func completion() throws {
+        let snapshot = try fixture(SessionsSnapshot.self, Fixtures.snapshot)
+        let id = snapshot.hosts.flatMap(\.sessions).first!.id
+        var waits: [CheckedContinuation<Void, Never>] = []
+        let model = AgentMonitorModel(completionWait: { await withCheckedContinuation { waits.append($0) } })
+        let plugin = AgentsPlugin(context: nil, model: model) { _, command, _ in
+            if let command { Smoke.commands.append(String(cString: command)) }
+        }
+        let pointer = Unmanaged.passUnretained(plugin).toOpaque()
+        defer {
+            plugin.stop()
+            waits.forEach { $0.resume() }
+            settle()
+            commands.removeAll()
+        }
+        func apply(_ revision: UInt64, _ state: HubSession.State?) {
+            model.apply(edited(snapshot, revision: revision, [id: state]))
+            settle()
+        }
+        func view(_ activity: String, _ region: Int32) -> NSViewController? {
+            activity.withCString { activity in
+                activityViewAgents(pointer, activity, region, nil).map {
+                    Unmanaged<NSViewController>.fromOpaque($0).takeRetainedValue()
+                }
+            }
+        }
+        func ids() throws -> [String] {
+            let data = Data(String(cString: plugin.activitiesSnapshot()).utf8)
+            let json = try JSONSerialization.jsonObject(with: data) as! [String: [[String: Any]]]
+            return json["activities"]!.map { $0["id"] as! String }
+        }
+        let client = UUID()
+        model.receiveConnected(ConnectedEvent(client_id: client))
+        apply(1, .idle)
+        try check(!model.agentFinished && waits.isEmpty, "initial idle is only a baseline")
+        try check(view("agent-finished", 0) == nil, "inactive completion factory rejected")
+        apply(2, .working)
+        apply(2, .idle); apply(1, .idle)
+        try check(!model.agentFinished && waits.isEmpty, "duplicate and stale snapshots cannot complete")
+        commands.removeAll()
+        apply(3, .idle)
+        try check(model.agentFinished && waits.count == 1 && commands == ["activities.changed"], "accepted working to idle publishes completion")
+        apply(3, .working); apply(2, .working); apply(3, .idle)
+        try check(waits.count == 1 && commands == ["activities.changed"], "duplicate and stale snapshots do not restart an active timer")
+        try check(try ids() == ["agent-finished"], "stable completion activity ID")
+        for region: Int32 in [0, 1] {
+            let controller = view("agent-finished", region)
+            try check(controller != nil, "completion native factory region \(region)")
+            if let controller {
+                controller.view.frame = NSRect(x: 0, y: 0, width: region == 0 ? 7 : 100, height: 18)
+                try render(controller.view, "agent-finished-\(region)")
+            }
+        }
+        try check(view("agent-finished", 2) == nil && view("unknown", 0) == nil, "invalid activity factory requests rejected")
+        model.receive(question(session: "not-in-inventory", notify: true)); settle()
+        try check(try ids() == ["input-needed", "agent-finished"], "both activities coexist")
+        try check(view("input-needed", 1) != nil, "existing input factory remains active")
+        apply(4, .working); apply(5, .idle)
+        try check(waits.count == 2, "next completion starts a fresh wait")
+        waits.removeFirst().resume(); settle()
+        try check(model.agentFinished, "cancelled old wait cannot expire retriggered notification")
+        commands.removeAll()
+        waits.removeFirst().resume(); settle()
+        try check(!model.agentFinished && commands == ["activities.changed"], "injected expiry removes completion and publishes")
+        try check(try ids() == ["input-needed"], "expiry preserves input activity")
+        apply(6, .idle)
+        apply(7, .needsInput); apply(8, .idle)
+        apply(9, .paused); apply(10, .idle)
+        apply(11, .other("compacting")); apply(12, .idle)
+        apply(13, .working); apply(14, nil); apply(15, .idle)
+        try check(!model.agentFinished && waits.isEmpty, "idle repeats, other transitions, removal and reappearance do not complete")
+        apply(16, .working)
+        model.connectionLost("test")
+        apply(17, .idle)
+        model.receiveConnected(ConnectedEvent(client_id: client))
+        apply(1, .idle)
+        try check(!model.agentFinished, "same-hub reconnect never compares stale pre-disconnect sessions")
+        apply(2, .working)
+        model.receiveConnected(ConnectedEvent(client_id: UUID()))
+        apply(1, .idle)
+        try check(!model.agentFinished, "new-hub reconnect establishes a fresh baseline")
+        apply(2, .working); apply(3, .idle)
+        model.connectionLost("test"); settle()
+        try check(!model.agentFinished, "disconnect clears active completion")
+        waits.removeFirst().resume(); settle()
+        model.receiveConnected(ConnectedEvent(client_id: client))
+        apply(1, .working); apply(2, .idle)
+        model.clear(); settle()
+        waits.removeFirst().resume(); settle()
+        model.receiveConnected(ConnectedEvent(client_id: client))
+        apply(1, .idle)
+        try check(!model.agentFinished && !model.needsAttention, "clear cancels timer and baseline")
+        apply(2, .working); apply(3, .idle)
+        model.stop()
+        waits.removeFirst().resume(); settle()
+        apply(4, .working); apply(5, .idle)
+        try check(!model.agentFinished && waits.isEmpty && view("agent-finished", 0) == nil, "stop cancels timer and rejects future completions")
+    }
+
     @MainActor static func model() throws {
         let snapshot = try fixture(SessionsSnapshot.self, Fixtures.snapshot)
         let requests = try fixture([InteractionRequestEvent].self, Fixtures.interactionRequests)
@@ -127,8 +227,8 @@ struct Smoke {
         requests.forEach(model.receive)
         model.receive(requests[0])
         try check(model.connection == .live(clientID: client), "connected")
-        try check(model.questions.map(\.id) == [q1.id, q2.id] && model.selectedID == q1.id, "questions keyed by request ID, duplicates ignored, first selected")
-        try check(model.origin(of: model.questions[0]) == "claude · workstation", "origin joined from the session inventory")
+        try check(model.questions.map(\.id) == [q2.id, q1.id] && model.selectedID == q1.id, "questions newest first, keyed by request ID, duplicates ignored, first arrival selected")
+        try check(model.origin(of: model.questions[1]) == "claude · workstation", "origin joined from the session inventory")
         try check(model.needsAttention, "notify:true question raises attention")
 
         // Choice: sending, then SSE accepted + delivered arrive before the 202.
@@ -180,20 +280,28 @@ struct Smoke {
         // Staleness from the inventory.
         let notification = try fixture(NotificationEvent.self, Fixtures.notification)
         model.receive(notification)
-        let notified = model.questions.last!
+        let notified = model.questions.first!
         try check(model.status(of: notified) == .notifyOnly && model.needsAttention, "notification event: alerts, not answerable")
         model.apply(edited(snapshot, revision: 12, [notification.session_id: .working]))
-        try check(model.status(of: model.questions.last!) == .notifyOnly, "snapshot with an old revision ignored")
+        try check(model.status(of: model.questions.first!) == .notifyOnly, "snapshot with an old revision ignored")
         model.apply(edited(snapshot, revision: 13, [notification.session_id: .working]))
-        try check(model.status(of: model.questions.last!) == .closed(.sessionMovedOn) && !model.needsAttention, "session left needs_input: closed, attention cleared")
+        try check(model.status(of: model.questions.first!) == .closed(.sessionMovedOn) && !model.needsAttention, "session left needs_input: closed, attention cleared")
 
         let early = question(session: "d450ab28-4e7c-4a1b-b9d6-2c8f3e1a7b65")
         model.receive(early)
         model.apply(edited(snapshot, revision: 14, [notification.session_id: .working]))
-        try check(model.status(of: model.questions.last!) == .open, "question that arrives before its needs_input snapshot stays open")
+        try check(model.status(of: model.questions.first!) == .open, "question that arrives before its needs_input snapshot stays open")
         model.apply(edited(snapshot, revision: 15, ["d450ab28-4e7c-4a1b-b9d6-2c8f3e1a7b65": .needsInput]))
         model.apply(edited(snapshot, revision: 16, ["d450ab28-4e7c-4a1b-b9d6-2c8f3e1a7b65": nil]))
-        try check(model.status(of: model.questions.last!) == .closed(.sessionRemoved), "session removed: closed")
+        try check(model.status(of: model.questions.first!) == .closed(.sessionRemoved), "session removed: closed")
+
+        // Withdrawn by the agent: closed at once; unknown or repeated IDs are no-ops.
+        let withdrawn = question(session: "not-in-inventory", notify: true)
+        model.receive(withdrawn)
+        let cancel = try fixture(RequestCancelledEvent.self, #"{"request_id":"\#(withdrawn.request.id.uuidString.lowercased())","session_id":"8f14e45f-ceea-467a-a8a4-9e2d5c1f0b37"}"#)
+        model.receive(cancel); model.receive(cancel)
+        model.receive(RequestCancelledEvent(request_id: UUID(), session_id: "x"))
+        try check(model.status(of: model.questions.first!) == .closed(.withdrawn) && !model.needsAttention, "request_cancelled closes the question and clears attention")
 
         // Reconnects.
         let pending = question(session: "not-in-inventory")
@@ -209,9 +317,9 @@ struct Smoke {
         model.receiveConnected(ConnectedEvent(client_id: client))
         try check(model.answers[pending.request.id]?.phase == .unconfirmed, "reconnect: accepted answers can't get their status any more")
         model.apply(edited(snapshot, revision: 1, [:]))
-        try check(model.hosts.count == 3 && model.status(of: model.questions.last!) == .open, "revision resets on connected; same hub keeps questions open")
+        try check(model.hosts.count == 3 && model.status(of: model.questions.first!) == .open, "revision resets on connected; same hub keeps questions open")
         model.receiveConnected(ConnectedEvent(client_id: UUID()))
-        try check(model.status(of: model.questions.last!) == .closed(.hubRestarted), "new client ID: hub restarted, open questions closed")
+        try check(model.status(of: model.questions.first!) == .closed(.hubRestarted), "new client ID: hub restarted, open questions closed")
 
         model.stop()
         model.receive(question(session: "x")); model.navigate(.needsInput)
@@ -226,7 +334,7 @@ struct Smoke {
         let requests = try fixture([InteractionRequestEvent].self, Fixtures.interactionRequests)
         let transport = FakeTransport()
         // keepFinished 0: a settled question disappears on the next event, which
-        // shifts every later question up one position.
+        // shifts every older question up one position.
         let model = AgentMonitorModel(keepFinished: 0)
         model.transport = transport
         let pane = NeedsInputPane(model: model, compact: false)
@@ -262,7 +370,7 @@ struct Smoke {
         let newcomer = question(session: "not-in-inventory")
         model.receive(newcomer)
         settle()
-        try check(model.questions.map(\.id) == [requests[1].request.id, newcomer.request.id] && model.selectedID == requests[1].request.id, "pruned selection falls to the question now first")
+        try check(model.questions.map(\.id) == [newcomer.request.id, requests[1].request.id] && model.selectedID == requests[1].request.id, "newcomer on top; pruned selection falls to the question now in its row")
         try check(optionText(0)?.contains("cloudflared-tunnel-token") == true && list.subviews.count == 2, "options rebuilt for the question now at that position, not left stale")
 
         // Reply via the native editor and Send.

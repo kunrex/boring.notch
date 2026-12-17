@@ -40,7 +40,7 @@ final class AgentMonitorModel: ObservableObject {
     }
 
     /// Why nobody can answer a question any more, when this device did not answer it.
-    enum ClosedReason: Equatable { case sessionMovedOn, sessionRemoved, hubRestarted }
+    enum ClosedReason: Equatable { case sessionMovedOn, sessionRemoved, hubRestarted, withdrawn }
 
     struct Question: Equatable, Identifiable {
         let request: InteractionRequest
@@ -108,8 +108,14 @@ final class AgentMonitorModel: ObservableObject {
     // sessions_snapshot inventory.
     @Published private(set) var hosts: [HubHost] = []
     private var revision: UInt64?
+    // Separate from the visible inventory: stale sessions stay on screen offline,
+    // but the first snapshot of each connection only establishes a baseline.
+    private var completionBaseline: [String: HubSession.State]?
+    @Published private(set) var agentFinished = false
+    private var completionTask: Task<Void, Never>?
+    private let completionWait: @MainActor () async throws -> Void
 
-    // Questions in arrival order, keyed everywhere else by request ID.
+    // Questions newest first, keyed everywhere else by request ID.
     @Published private(set) var questions: [Question] = []
     @Published private(set) var answers: [UUID: Answer] = [:]
     @Published private(set) var drafts: [UUID: String] = [:]
@@ -131,8 +137,11 @@ final class AgentMonitorModel: ObservableObject {
     /// - confirmationWait: how long an accepted answer may wait for delivered/failed
     ///   before it is shown as unconfirmed.
     /// - keepFinished: answered/closed questions kept for review; older ones are dropped.
+    /// - completionWait: how long the completion notification stays visible.
     init(confirmationWait: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
-         keepFinished: Int = 10) {
+         keepFinished: Int = 10,
+         completionWait: @escaping @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(5)) }) {
+        self.completionWait = completionWait
         self.confirmationWait = confirmationWait
         self.keepFinished = keepFinished
     }
@@ -198,11 +207,13 @@ final class AgentMonitorModel: ObservableObject {
         for (id, answer) in answers where answer.phase == .accepted { answers[id]?.phase = .unconfirmed }
         lastClientID = event.client_id
         revision = nil
+        resetCompletion()
         connection = .live(clientID: event.client_id)
     }
 
     func connectionLost(_ reason: String) {
         guard isAlive else { return }
+        resetCompletion()
         connection = .offline(reason)
         for (id, answer) in answers where answer.phase == .accepted { answers[id]?.phase = .unconfirmed }
     }
@@ -211,12 +222,30 @@ final class AgentMonitorModel: ObservableObject {
         guard isAlive else { return }
         if let revision, snapshot.revision <= revision { return }
         revision = snapshot.revision
+        if case .live = connection {
+            let current = snapshot.hosts.flatMap(\.sessions).reduce(into: [String: HubSession.State]()) { $0[$1.id] = $1.state }
+            if let baseline = completionBaseline,
+               current.contains(where: { $0.value == .idle && baseline[$0.key] == .working }) {
+                showCompletion()
+            }
+            completionBaseline = current
+        }
         hosts = snapshot.hosts
         updateLiveness()
     }
 
     func receive(_ event: InteractionRequestEvent) {
         add(Question(request: event.request, notify: event.notify, receivedAt: Date()))
+    }
+
+    /// The agent withdrew the question (answered locally). Unknown IDs are a no-op.
+    /// Withdrawal only wins if no answer was accepted, so an unconfirmed one was not.
+    func receive(_ event: RequestCancelledEvent) {
+        guard let index = questions.firstIndex(where: { $0.id == event.request_id }),
+              questions[index].closed == nil else { return }
+        questions[index].closed = .withdrawn
+        if answers[event.request_id]?.phase == .unconfirmed { answers[event.request_id] = nil }
+        prune()
     }
 
     func receive(_ event: NotificationEvent) {
@@ -320,6 +349,24 @@ final class AgentMonitorModel: ObservableObject {
         }
     }
 
+    private func showCompletion() {
+        completionTask?.cancel()
+        agentFinished = true
+        completionTask = Task { [weak self, completionWait] in
+            do { try await completionWait() } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.agentFinished = false
+            self.completionTask = nil
+        }
+    }
+
+    private func resetCompletion() {
+        completionTask?.cancel()
+        completionTask = nil
+        agentFinished = false
+        completionBaseline = nil
+    }
+
     // MARK: Lifecycle
 
     /// Forget everything received so far, as if newly connecting.
@@ -345,6 +392,7 @@ final class AgentMonitorModel: ObservableObject {
     }
 
     private func cancelWork() {
+        resetCompletion()
         generation += 1
         waits.values.forEach { $0.cancel() }
         waits.removeAll()
@@ -356,7 +404,7 @@ final class AgentMonitorModel: ObservableObject {
         guard isAlive, !questions.contains(where: { $0.id == question.id }) else { return }
         var question = question
         question.sawNeedsInput = sessionState(question.request.session_id) == .needsInput
-        questions.append(question)
+        questions.insert(question, at: 0)
         if selectedID == nil { selectedID = question.id; highlight = 0 }
         prune()
     }
@@ -366,8 +414,9 @@ final class AgentMonitorModel: ObservableObject {
         return nil
     }
 
-    /// The hub never tells clients a question was cancelled. A session seen in
-    /// needs_input that later leaves it, or disappears, means the question is over.
+    /// Completion and removal cancel questions without a request_cancelled event.
+    /// A session seen in needs_input that later leaves it, or disappears, means
+    /// the question is over.
     /// A question that arrives before its needs_input snapshot is left alone.
     private func updateLiveness() {
         var updated = questions
@@ -391,11 +440,13 @@ final class AgentMonitorModel: ObservableObject {
             }
         }
         guard finished.count > keepFinished else { return }
-        let dropped = Set(finished.prefix(finished.count - keepFinished).map(\.id))
+        let dropped = Set(finished.suffix(finished.count - keepFinished).map(\.id))
+        let selectedIndex = questions.firstIndex { $0.id == selectedID }
         questions.removeAll { dropped.contains($0.id) }
         for id in dropped { answers[id] = nil; drafts[id] = nil; waits.removeValue(forKey: id)?.cancel() }
         if let selectedID, dropped.contains(selectedID) {
-            self.selectedID = questions.first?.id
+            // Select whichever question now sits where the pruned one was.
+            self.selectedID = questions.isEmpty ? nil : questions[min(selectedIndex ?? 0, questions.count - 1)].id
             highlight = 0
         }
     }

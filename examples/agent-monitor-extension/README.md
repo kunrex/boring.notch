@@ -3,7 +3,9 @@
 Boring Notch extension for the agents hub (`Homelab/agents`, contract in its
 `docs/client-guide.md`). It adds an **Agents** tab with live sessions and the
 questions agents are waiting on you for, and a small notch notification
-(yellow dot, "input needed") while a `notify` question is waiting.
+(yellow dot, "Input Needed") while a `notify` question is waiting. A green
+"Agent Finished" notification lasts 5 seconds after a live session changes from
+working to idle; another completion restarts the timer.
 
 ## Build and test
 

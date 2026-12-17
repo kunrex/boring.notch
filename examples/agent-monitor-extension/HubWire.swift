@@ -123,6 +123,12 @@ struct InteractionRequest: Decodable, Equatable, Identifiable {
 }
 
 /// `notification` event data: a summary only, with no actions to answer.
+/// A question withdrawn by its agent, e.g. answered in the local harness.
+struct RequestCancelledEvent: Decodable, Equatable {
+    let request_id: UUID
+    let session_id: String
+}
+
 struct NotificationEvent: Decodable, Equatable {
     let session_id: String
     let request_id: UUID

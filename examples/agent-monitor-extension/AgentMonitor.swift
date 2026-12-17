@@ -171,27 +171,28 @@ final class AgentsController: NSHostingController<AnyView> {
 
 // MARK: Notch notification (live activity)
 
-/// Leading: a needs-input dot. Trailing: "input needed". Static content; the
-/// host removes it when the activity leaves the snapshot.
-private struct InputNeededRegion: View {
+/// Shared notification geometry; the host removes it when it leaves the snapshot.
+private struct AgentActivityRegion: View {
     let region: Int32
+    let finished: Bool
+    private var color: Color { finished ? Color(nsColor: AnswerStatusStyle.mint) : AgentPalette.needsInput }
     var body: some View {
         Group {
             if region == 0 {
-                Circle().fill(AgentPalette.needsInput).frame(width: 7, height: 7)
+                Circle().fill(color).frame(width: 7, height: 7)
             } else {
-                Text("input needed").font(.system(size: 11, weight: .medium)).foregroundStyle(AgentPalette.needsInput)
+                Text(finished ? "Agent Finished" : "Input Needed").font(.system(size: 11, weight: .medium)).foregroundStyle(color)
             }
         }
         .fixedSize()
-        .accessibilityLabel("Agent input needed")
+        .accessibilityLabel(finished ? "Agent Finished" : "Agent input needed")
     }
 }
 
 @MainActor
-private final class InputNeededController: NSHostingController<InputNeededRegion> {
-    init(region: Int32) {
-        super.init(rootView: InputNeededRegion(region: region))
+private final class AgentActivityController: NSHostingController<AgentActivityRegion> {
+    init(region: Int32, finished: Bool) {
+        super.init(rootView: AgentActivityRegion(region: region, finished: finished))
         sizingOptions = [.preferredContentSize]
     }
     @available(*, unavailable)
@@ -201,9 +202,10 @@ private final class InputNeededController: NSHostingController<InputNeededRegion
 // MARK: Extension instance
 
 @MainActor
-private final class AgentsPlugin {
+final class AgentsPlugin {
     static let activityID = "input-needed"
-    let model = AgentMonitorModel()
+    static let finishedActivityID = "agent-finished"
+    let model: AgentMonitorModel
     let hub: LiveHub
     var settings: NSViewController?
     let context: UnsafeMutableRawPointer?
@@ -212,28 +214,38 @@ private final class AgentsPlugin {
     let tabs = strdup(AgentTabIcon.publication())!
     private var activities: UnsafeMutablePointer<CChar>?
     private var publishedAttention: Bool
+    private var publishedFinished: Bool
     private var attentionObservation: AnyCancellable?
 
-    init(context: UnsafeMutableRawPointer?, command: @escaping BNExtensionCommand) {
+    init(context: UnsafeMutableRawPointer?, model: AgentMonitorModel = AgentMonitorModel(), command: @escaping BNExtensionCommand) {
+        self.model = model
         self.context = context
         self.command = command
         hub = LiveHub(model: model)
         // The host reads the first activities snapshot itself; only later flips notify it.
         publishedAttention = model.needsAttention
+        publishedFinished = model.agentFinished
         attentionObservation = model.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.publishAttentionIfChanged() }
         }
     }
 
     private func publishAttentionIfChanged() {
-        guard let command, model.needsAttention != publishedAttention else { return }
+        guard let command,
+              model.needsAttention != publishedAttention || model.agentFinished != publishedFinished else { return }
         publishedAttention = model.needsAttention
+        publishedFinished = model.agentFinished
         "activities.changed".withCString { command(context, $0, 0) }
     }
 
     func activitiesSnapshot() -> UnsafePointer<CChar> {
-        let list: [[String: Any]] = model.needsAttention
-            ? [["id": Self.activityID, "label": "Agent input needed", "relevance": "active"]] : []
+        var list: [[String: Any]] = []
+        if model.needsAttention {
+            list.append(["id": Self.activityID, "label": "Agent input needed", "relevance": "active"])
+        }
+        if model.agentFinished {
+            list.append(["id": Self.finishedActivityID, "label": "Agent Finished", "relevance": "active"])
+        }
         let json = String(data: try! JSONSerialization.data(withJSONObject: ["activities": list]), encoding: .utf8)!
         free(activities)
         activities = strdup(json)
@@ -306,8 +318,11 @@ public func activitiesAgents(_ pointer: UnsafeMutableRawPointer) -> UnsafePointe
 }
 @_cdecl("bn_extension_activity_view_v1") @MainActor
 public func activityViewAgents(_ pointer: UnsafeMutableRawPointer, _ activityID: UnsafePointer<CChar>, _ region: Int32, _ displayID: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
-    guard Thread.isMainThread, String(cString: activityID) == AgentsPlugin.activityID, region == 0 || region == 1 else { return nil }
+    guard Thread.isMainThread, region == 0 || region == 1 else { return nil }
     let plugin = Unmanaged<AgentsPlugin>.fromOpaque(pointer).takeUnretainedValue()
-    guard plugin.model.needsAttention else { return nil }
-    return Unmanaged.passRetained(InputNeededController(region: region)).toOpaque()
+    let id = String(cString: activityID)
+    let finished = id == AgentsPlugin.finishedActivityID
+    guard plugin.model.isAlive,
+          (finished && plugin.model.agentFinished) || (id == AgentsPlugin.activityID && plugin.model.needsAttention) else { return nil }
+    return Unmanaged.passRetained(AgentActivityController(region: region, finished: finished)).toOpaque()
 }
