@@ -153,6 +153,13 @@ struct ExtensionsSettingsView: View {
 @MainActor
 private struct ExtensionSettingsController: NSViewControllerRepresentable {
     let controller: NSViewController
-    func makeNSViewController(context: Context) -> NSViewController { controller }
-    func updateNSViewController(_ controller: NSViewController, context: Context) {}
+    func makeNSViewController(context: Context) -> ExtensionSettingsContainer {
+        ExtensionSettingsContainer(content: controller)
+    }
+    func updateNSViewController(_ container: ExtensionSettingsContainer, context: Context) {
+        container.update(controller)
+    }
+    static func dismantleNSViewController(_ container: ExtensionSettingsContainer, coordinator: ()) {
+        container.unmount()
+    }
 }
